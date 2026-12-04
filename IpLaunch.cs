@@ -19,6 +19,7 @@ public sealed class LaunchRule
     public string StartIn { get; set; }
     public string AllowedIps { get; set; }
     public bool StartOnSignIn { get; set; }
+    internal bool IsOpen { get; set; }
 
     internal string Name
     {

@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -82,15 +84,16 @@ internal static class AppCatalog
             Environment.SpecialFolder.Programs, Environment.SpecialFolder.CommonPrograms,
             Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.CommonDesktopDirectory
         };
-        return Read(locations.Select(Environment.GetFolderPath));
+        return Read(locations.Select(Environment.GetFolderPath), true);
     }
 
-    internal static List<LaunchRule> Read(IEnumerable<string> locations)
+    internal static List<LaunchRule> Read(IEnumerable<string> locations, bool includeOpenWindows = false)
     {
         var apps = new Dictionary<string, LaunchRule>(StringComparer.OrdinalIgnoreCase);
-        var shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+        object shell = null;
         try
         {
+            shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
             foreach (string folder in locations.Where(Directory.Exists))
             foreach (string link in FindLinks(folder))
             {
@@ -99,8 +102,63 @@ internal static class AppCatalog
                     apps.Add(app.ProgramPath, app);
             }
         }
-        finally { Marshal.FinalReleaseComObject(shell); }
-        return apps.Values.OrderBy(app => app.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+        catch (COMException) { }
+        catch (TargetInvocationException) { }
+        finally
+        {
+            if (shell != null)
+                Marshal.FinalReleaseComObject(shell);
+        }
+        if (includeOpenWindows)
+            AddOpenWindows(apps);
+        return apps.Values.OrderByDescending(app => app.IsOpen)
+                   .ThenBy(app => app.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+    }
+
+    private static void AddOpenWindows(Dictionary<string, LaunchRule> apps)
+    {
+        int currentId;
+        int currentSession;
+        using (var current = Process.GetCurrentProcess())
+        {
+            currentId = current.Id;
+            currentSession = current.SessionId;
+        }
+        foreach (var process in Process.GetProcesses())
+        using (process)
+        {
+            try
+            {
+                if (process.Id == currentId || process.SessionId != currentSession ||
+                    process.MainWindowHandle == IntPtr.Zero)
+                    continue;
+                var module = process.MainModule;
+                string path = module == null ? null : module.FileName;
+                if (!String.Equals(Path.GetExtension(path), ".exe", StringComparison.OrdinalIgnoreCase) ||
+                    !File.Exists(path))
+                    continue;
+                string fileName = Path.GetFileName(path);
+                // This host displays other apps' windows and is not their executable.
+                if (String.Equals(fileName, "ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                LaunchRule app;
+                if (!apps.TryGetValue(path, out app))
+                {
+                    app = new LaunchRule
+                    {
+                        ProgramPath = path,
+                        DisplayName = module.FileVersionInfo.FileDescription
+                    };
+                    apps.Add(path, app);
+                }
+                app.IsOpen = true;
+            }
+            catch (Win32Exception) { }
+            catch (InvalidOperationException) { }
+            catch (NotSupportedException) { }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     private static IEnumerable<string> FindLinks(string folder)
@@ -177,8 +235,9 @@ internal sealed class AppPicker : Form
     private readonly AppIcons icons;
     private readonly Label feedback = new Label();
     private readonly Button choose;
+    private readonly Button refresh;
     private readonly Func<List<LaunchRule>> readCatalog;
-    private bool loading = true;
+    private bool loading;
     private bool loadFailed;
 
     internal LaunchRule SelectedApp { get; private set; }
@@ -189,7 +248,7 @@ internal sealed class AppPicker : Form
         Text = "Выбор программы";
         Icon = Program.AppIcon;
         StartPosition = FormStartPosition.CenterParent;
-        ClientSize = new Size(720, 480);
+        ClientSize = new Size(760, 490);
         MinimumSize = new Size(580, 420);
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = new Font("Segoe UI", 11);
@@ -207,25 +266,28 @@ internal sealed class AppPicker : Form
         layout.Controls.Add(search);
         results.Columns.Add("Программа", 260);
         results.Columns.Add("Файл", 350);
+        results.Columns.Add("Состояние", 115);
         icons = new AppIcons(results);
         results.Resize += delegate
         {
             int width = Math.Max(200, results.ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
-            results.Columns[0].Width = width * 45 / 100;
-            results.Columns[1].Width = width - results.Columns[0].Width;
+            results.Columns[0].Width = width * 42 / 100;
+            results.Columns[2].Width = Math.Max(105, width * 19 / 100);
+            results.Columns[1].Width = Math.Max(50, width - results.Columns[0].Width - results.Columns[2].Width);
         };
         results.SelectedIndexChanged += delegate { choose.Enabled = results.SelectedItems.Count > 0; };
         results.DoubleClick += SelectApp;
         layout.Controls.Add(results);
         feedback.AutoSize = true;
         feedback.Margin = new Padding(0, 9, 0, 9);
-        feedback.Text = "Ищу программы в меню «Пуск» и на рабочем столе…";
+        feedback.Text = "Ищу открытые программы и ярлыки…";
         layout.Controls.Add(feedback);
         choose = LauncherStyle.Button("Выбрать", SelectApp, true);
         choose.Enabled = false;
+        refresh = LauncherStyle.Button("Обновить список", LoadCatalog);
         var cancel = LauncherStyle.Button("Отмена", delegate { DialogResult = DialogResult.Cancel; });
         layout.Controls.Add(LauncherStyle.Buttons(choose,
-            LauncherStyle.Button("Указать .exe вручную…", Browse), cancel));
+            refresh, LauncherStyle.Button("Указать .exe вручную…", Browse), cancel));
         ActiveControl = search;
         AcceptButton = choose;
         CancelButton = cancel;
@@ -234,12 +296,23 @@ internal sealed class AppPicker : Form
 
     private async void LoadCatalog(object sender, EventArgs args)
     {
+        if (loading)
+            return;
+        loading = true;
+        loadFailed = false;
+        choose.Enabled = false;
+        refresh.Enabled = false;
+        results.Enabled = false;
+        feedback.Text = "Ищу открытые программы и ярлыки…";
         try { apps = await Task.Run(readCatalog); }
         catch (COMException) { loadFailed = true; }
         catch (TargetInvocationException) { loadFailed = true; }
+        catch (Win32Exception) { loadFailed = true; }
         if (IsDisposed || Disposing)
             return;
         loading = false;
+        refresh.Enabled = true;
+        results.Enabled = true;
         ApplyFilter();
     }
 
@@ -257,7 +330,7 @@ internal sealed class AppPicker : Form
         {
             results.Items.Clear();
             foreach (var app in matches)
-                results.Items.Add(new ListViewItem(new[] { app.Name, Path.GetFileName(app.ProgramPath) })
+                results.Items.Add(new ListViewItem(new[] { app.Name, Path.GetFileName(app.ProgramPath), app.IsOpen ? "Открыта" : "" })
                     { Tag = app, ToolTipText = app.ProgramPath, ImageIndex = icons.ForPath(app.ProgramPath) });
             if (results.Items.Count > 0)
                 results.Items[0].Selected = true;
@@ -266,12 +339,12 @@ internal sealed class AppPicker : Form
         choose.Enabled = results.SelectedItems.Count > 0;
         feedback.Text = loadFailed ? "Список недоступен. Можно указать .exe вручную."
             : matches.Length == 0 ? "Совпадений нет. Попробуйте другое название или укажите .exe."
-            : String.Format("Найдено программ: {0}", matches.Length);
+            : String.Format("Найдено: {0} · Открыто: {1}", matches.Length, matches.Count(app => app.IsOpen));
     }
 
     private void SelectApp(object sender, EventArgs args)
     {
-        if (results.SelectedItems.Count != 1)
+        if (loading || results.SelectedItems.Count != 1)
             return;
         SelectedApp = (LaunchRule)results.SelectedItems[0].Tag;
         DialogResult = DialogResult.OK;
