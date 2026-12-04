@@ -129,8 +129,7 @@ internal sealed class LauncherWindow : Form
     private bool refreshing;
     private bool checking;
 
-    internal LauncherWindow(string settingsPath = null, WindowsStartup windowsStartup = null,
-                            bool fromSignIn = false)
+    internal LauncherWindow(string settingsPath = null, WindowsStartup windowsStartup = null)
     {
         this.settingsPath = settingsPath ?? DefaultSettingsPath;
         this.windowsStartup = windowsStartup ?? new WindowsStartup();
@@ -222,8 +221,6 @@ internal sealed class LauncherWindow : Form
                 using (var input = File.OpenRead(this.settingsPath))
                     rules = (List<LaunchRule>)Serializer.Deserialize(input);
             RefreshRules(rules.Count > 0 ? 0 : -1);
-            if (fromSignIn && rules.Any(rule => rule.StartOnSignIn))
-                Shown += RunStartupRules;
         }
         catch (Exception error)
         {
@@ -451,9 +448,11 @@ internal sealed class LauncherWindow : Form
         }
     }
 
-    private async void RunStartupRules(object sender, EventArgs args)
+    internal async void RunStartupRules()
     {
         var layout = Controls[0];
+        if (!layout.Enabled || !rules.Any(rule => rule.StartOnSignIn))
+            return;
         checking = true;
         layout.Enabled = false;
         status.Text = "Проверяю IP для программ с автозапуском…";
@@ -559,21 +558,24 @@ internal static class Program
             return;
         }
         bool fromSignIn = args.Length == 1 && args[0] == WindowsStartup.Argument;
-        LauncherUpdate.Finish(args);
+        bool afterUpdate = LauncherUpdate.Finish(args);
         bool first;
         string userSid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
         using (var instance = new Mutex(true, @"Global\IpLaunch-" + userSid, out first))
         {
+            string openEventName = @"Local\IpLaunchShow-" + userSid;
             if (!first)
             {
-                if (!fromSignIn)
-                    MessageBox.Show("IP-лаунчер уже открыт.", "IP-лаунчер");
+                if (!fromSignIn && !LauncherTray.RequestOpen(openEventName))
+                    MessageBox.Show("IP-лаунчер уже запущен. Проверьте область уведомлений Windows.", "IP-лаунчер");
                 return;
             }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            Application.Run(new LauncherWindow(fromSignIn: fromSignIn));
+            using (var window = new LauncherWindow())
+            using (var tray = new LauncherTray(window, openEventName, fromSignIn, afterUpdate))
+                Application.Run(tray);
         }
     }
 }

@@ -3,8 +3,91 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
+
+internal sealed class LauncherTray : ApplicationContext
+{
+    private readonly LauncherWindow window;
+    private readonly EventWaitHandle openEvent;
+    private readonly RegisteredWaitHandle openWait;
+    private readonly ContextMenuStrip menu = new ContextMenuStrip();
+    private readonly NotifyIcon icon;
+    private readonly bool fromSignIn;
+    private readonly bool showWindow;
+
+    internal LauncherTray(LauncherWindow window, string eventName, bool fromSignIn, bool showWindow)
+    {
+        this.window = window;
+        this.fromSignIn = fromSignIn;
+        this.showWindow = showWindow;
+        // A native handle lets the tray and a second launch activate the window without showing it first.
+        GC.KeepAlive(window.Handle);
+        window.FormClosed += WindowClosed;
+        menu.Items.Add("Открыть IP-лаунчер", null, delegate { OpenWindow(); });
+        menu.Items.Add("Выход", null, delegate { window.Close(); });
+        icon = new NotifyIcon { Icon = Program.AppIcon, Text = "IP-лаунчер", ContextMenuStrip = menu, Visible = true };
+        icon.DoubleClick += delegate { OpenWindow(); };
+
+        openEvent = new EventWaitHandle(false, EventResetMode.AutoReset, eventName);
+        openWait = ThreadPool.RegisterWaitForSingleObject(openEvent, QueueOpen, null, Timeout.Infinite, false);
+        Application.Idle += Initialize;
+    }
+
+    internal static bool RequestOpen(string eventName)
+    {
+        EventWaitHandle signal;
+        if (!EventWaitHandle.TryOpenExisting(eventName, out signal))
+            return false;
+        using (signal)
+            return signal.Set();
+    }
+
+    private void Initialize(object sender, EventArgs args)
+    {
+        Application.Idle -= Initialize;
+        if (showWindow)
+            OpenWindow();
+        if (fromSignIn)
+            window.RunStartupRules();
+    }
+
+    private void QueueOpen(object state, bool timedOut)
+    {
+        try { window.BeginInvoke(new Action(OpenWindow)); }
+        catch (InvalidOperationException) { }
+    }
+
+    private void OpenWindow()
+    {
+        if (window.IsDisposed || window.Disposing)
+            return;
+        window.Show();
+        if (window.WindowState == FormWindowState.Minimized)
+            window.WindowState = FormWindowState.Normal;
+        window.Activate();
+    }
+
+    private void WindowClosed(object sender, FormClosedEventArgs args)
+    {
+        ExitThread();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            Application.Idle -= Initialize;
+            window.FormClosed -= WindowClosed;
+            openWait.Unregister(null);
+            openEvent.Dispose();
+            icon.Dispose();
+            menu.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
 
 internal sealed class AppIcons : IDisposable
 {
